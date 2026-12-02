@@ -1,0 +1,242 @@
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { db } from '../db/index.js';
+import { nodeOutages, nodes, zoneOutages, zones } from '../db/schema.js';
+
+export const MISSED_PING_THRESHOLD = 3;
+
+export interface ZoneStatus {
+  zoneId: number;
+  zoneName: string;
+  totalNodes: number;
+  offlineNodes: number;
+  hasActiveOutage: boolean;
+  outageStartedAt: string | null;
+}
+
+export async function handleNodePing(nodeId: string): Promise<boolean> {
+  return db.transaction(async (tx) => {
+    const [updatedNode] = await tx
+      .update(nodes)
+      .set({ lastPingAt: sql`NOW()` })
+      .where(eq(nodes.id, nodeId))
+      .returning({
+        id: nodes.id,
+        zoneId: nodes.zoneId,
+        isOffline: nodes.isOffline,
+        activeNodeOutageId: nodes.activeNodeOutageId,
+      });
+
+    if (!updatedNode) {
+      return false;
+    }
+
+    if (updatedNode.isOffline) {
+      if (updatedNode.activeNodeOutageId !== null) {
+        await tx
+          .update(nodeOutages)
+          .set({ endedAt: sql`NOW()` })
+          .where(
+            and(
+              eq(nodeOutages.id, updatedNode.activeNodeOutageId),
+              isNull(nodeOutages.endedAt),
+            ),
+          );
+      }
+
+      await tx
+        .update(nodes)
+        .set({
+          isOffline: false,
+          activeNodeOutageId: null,
+        })
+        .where(eq(nodes.id, updatedNode.id));
+
+      const [zoneCounts] = await tx
+        .select({
+          totalNodes: sql<number>`cast(count(*) as int)`,
+          offlineNodes: sql<number>`cast(count(*) filter (where ${nodes.isOffline} = true) as int)`,
+        })
+        .from(nodes)
+        .where(eq(nodes.zoneId, updatedNode.zoneId));
+
+      const totalNodes = zoneCounts?.totalNodes ?? 0;
+      const offlineNodes = zoneCounts?.offlineNodes ?? 0;
+
+      if (offlineNodes * 2 <= totalNodes) {
+        await tx
+          .update(zoneOutages)
+          .set({ endedAt: sql`NOW()` })
+          .where(
+            and(
+              eq(zoneOutages.zoneId, updatedNode.zoneId),
+              isNull(zoneOutages.endedAt),
+            ),
+          );
+      }
+    }
+
+    return true;
+  });
+}
+
+export async function evaluateOutages(): Promise<void> {
+  await db.transaction(async (tx) => {
+    const timedOutNodes = await tx
+      .select({
+        id: nodes.id,
+        zoneId: nodes.zoneId,
+        pingIntervalSec: nodes.pingIntervalSec,
+        lastPingAt: nodes.lastPingAt,
+      })
+      .from(nodes)
+      .where(
+        and(
+          eq(nodes.isOffline, false),
+          sql`${nodes.lastPingAt} < NOW() - make_interval(secs => ${nodes.pingIntervalSec} * ${MISSED_PING_THRESHOLD})`,
+        ),
+      );
+
+    for (const node of timedOutNodes) {
+      const startedAt = new Date(
+        node.lastPingAt.getTime() + node.pingIntervalSec * 1000,
+      );
+
+      const [activeZoneOutage] = await tx
+        .select({ id: zoneOutages.id })
+        .from(zoneOutages)
+        .where(
+          and(
+            eq(zoneOutages.zoneId, node.zoneId),
+            isNull(zoneOutages.endedAt),
+          ),
+        )
+        .limit(1);
+
+      const [createdNodeOutage] = await tx
+        .insert(nodeOutages)
+        .values({
+          nodeId: node.id,
+          zoneOutageId: activeZoneOutage?.id ?? null,
+          startedAt,
+        })
+        .returning({ id: nodeOutages.id });
+
+      if (!createdNodeOutage) {
+        throw new Error(`Failed to create node_outages row for node ${node.id}`);
+      }
+
+      await tx
+        .update(nodes)
+        .set({
+          isOffline: true,
+          activeNodeOutageId: createdNodeOutage.id,
+        })
+        .where(eq(nodes.id, node.id));
+    }
+
+    const zoneAggregates = await tx
+      .select({
+        zoneId: nodes.zoneId,
+        totalNodes: sql<number>`cast(count(*) as int)`,
+        offlineNodes: sql<number>`cast(count(*) filter (where ${nodes.isOffline} = true) as int)`,
+      })
+      .from(nodes)
+      .groupBy(nodes.zoneId);
+
+    for (const zone of zoneAggregates) {
+      if (zone.offlineNodes * 2 <= zone.totalNodes) {
+        continue;
+      }
+
+      let [activeZoneOutage] = await tx
+        .select({ id: zoneOutages.id })
+        .from(zoneOutages)
+        .where(
+          and(
+            eq(zoneOutages.zoneId, zone.zoneId),
+            isNull(zoneOutages.endedAt),
+          ),
+        )
+        .limit(1);
+
+      if (!activeZoneOutage) {
+        const openOutages = await tx
+          .select({ startedAt: nodeOutages.startedAt })
+          .from(nodeOutages)
+          .innerJoin(nodes, eq(nodes.id, nodeOutages.nodeId))
+          .where(
+            and(
+              eq(nodes.zoneId, zone.zoneId),
+              isNull(nodeOutages.endedAt),
+            ),
+          )
+          .orderBy(nodeOutages.startedAt)
+          .limit(1);
+
+        const earliestStartedAt = openOutages[0]?.startedAt ?? new Date();
+
+        const [createdZoneOutage] = await tx
+          .insert(zoneOutages)
+          .values({
+            zoneId: zone.zoneId,
+            startedAt: earliestStartedAt,
+          })
+          .returning({ id: zoneOutages.id });
+
+        if (!createdZoneOutage) {
+          throw new Error(
+            `Failed to create zone_outages row for zone ${zone.zoneId}`,
+          );
+        }
+
+        activeZoneOutage = createdZoneOutage;
+      }
+
+      const zoneNodeIdsSubquery = tx
+        .select({ id: nodes.id })
+        .from(nodes)
+        .where(eq(nodes.zoneId, zone.zoneId));
+
+      await tx
+        .update(nodeOutages)
+        .set({ zoneOutageId: activeZoneOutage.id })
+        .where(
+          and(
+            isNull(nodeOutages.endedAt),
+            isNull(nodeOutages.zoneOutageId),
+            inArray(nodeOutages.nodeId, zoneNodeIdsSubquery),
+          ),
+        );
+    }
+  });
+}
+
+export async function getZonesStatus(): Promise<ZoneStatus[]> {
+  const rows = await db
+    .select({
+      zoneId: zones.id,
+      zoneName: zones.name,
+      totalNodes: sql<number>`cast(count(${nodes.id}) as int)`,
+      offlineNodes: sql<number>`cast(count(${nodes.id}) filter (where ${nodes.isOffline} = true) as int)`,
+      outageStartedAt: zoneOutages.startedAt,
+    })
+    .from(zones)
+    .leftJoin(nodes, eq(nodes.zoneId, zones.id))
+    .leftJoin(
+      zoneOutages,
+      and(eq(zoneOutages.zoneId, zones.id), isNull(zoneOutages.endedAt)),
+    )
+    .groupBy(zones.id, zones.name, zoneOutages.id, zoneOutages.startedAt)
+    .orderBy(zones.id);
+
+  return rows.map((row) => ({
+    zoneId: row.zoneId,
+    zoneName: row.zoneName,
+    totalNodes: row.totalNodes,
+    offlineNodes: row.offlineNodes,
+    hasActiveOutage: row.outageStartedAt !== null,
+    outageStartedAt: row.outageStartedAt
+      ? row.outageStartedAt.toISOString()
+      : null,
+  }));
+}
