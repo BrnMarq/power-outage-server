@@ -1,30 +1,27 @@
 /// <reference types="@cloudflare/workers-types" />
-import { handleAsNodeRequest } from 'cloudflare:node';
-import { app } from './app.js';
-import { evaluateOutages } from './services/outage.service.js';
+import {
+  evaluateOutages,
+  getZonesStatus,
+  handleNodePing,
+} from './services/outage.service.js';
 
-const WORKER_PORT = 3000;
+const UUID_V4_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export interface Env {
   DATABASE_URL: string;
   ENFORCE_HTTPS?: string;
 }
 
-app.listen(WORKER_PORT);
+function jsonResponse(body: unknown, status: number): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
 
 export default {
-  async fetch(
-    request: Request,
-    env: Env,
-    ctx: ExecutionContext,
-  ): Promise<Response> {
-    if (env.DATABASE_URL) {
-      process.env.DATABASE_URL = env.DATABASE_URL;
-    }
-    if (env.ENFORCE_HTTPS !== undefined) {
-      process.env.ENFORCE_HTTPS = env.ENFORCE_HTTPS;
-    }
-
+  async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const isPingRoute =
       request.method === 'GET' &&
@@ -34,10 +31,7 @@ export default {
     // Never emit HSTS headers on /api/v1/ping so clients do not upgrade future pings to HTTPS.
     if (!isPingRoute && env.ENFORCE_HTTPS === 'true' && url.protocol !== 'https:') {
       if (!url.host) {
-        return new Response(JSON.stringify({ error: 'HTTPS is required' }), {
-          status: 403,
-          headers: { 'Content-Type': 'application/json' },
-        });
+        return jsonResponse({ error: 'HTTPS is required' }, 403);
       }
 
       return Response.redirect(
@@ -46,31 +40,44 @@ export default {
       );
     }
 
-    const forwardedHeaders = new Headers(request.headers);
-    forwardedHeaders.set('x-forwarded-proto', url.protocol.replace(':', ''));
+    if (isPingRoute) {
+      const nodeIds = url.searchParams.getAll('id');
+      const nodeId = nodeIds.length === 1 ? nodeIds[0] : undefined;
 
-    const forwardedRequest = new Request(request, {
-      headers: forwardedHeaders,
-    });
+      if (!nodeId || !UUID_V4_REGEX.test(nodeId)) {
+        return jsonResponse(
+          { error: 'Invalid or missing node id (UUID v4 required)' },
+          400,
+        );
+      }
 
-    const response = await handleAsNodeRequest(
-      WORKER_PORT,
-      forwardedRequest,
-      env,
-      ctx,
-    );
+      try {
+        const found = await handleNodePing(nodeId, env.DATABASE_URL);
+        if (!found) {
+          return jsonResponse({ error: 'Node not found' }, 404);
+        }
 
-    if (isPingRoute && response.headers.has('strict-transport-security')) {
-      const headers = new Headers(response.headers);
-      headers.delete('strict-transport-security');
-      return new Response(response.body, {
-        status: response.status,
-        statusText: response.statusText,
-        headers,
-      });
+        return new Response('OK', {
+          status: 200,
+          headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+        });
+      } catch (error: unknown) {
+        console.error('Error handling node ping:', error);
+        return jsonResponse({ error: 'Internal server error' }, 500);
+      }
     }
 
-    return response;
+    if (request.method === 'GET' && url.pathname === '/api/v1/status') {
+      try {
+        const status = await getZonesStatus(env.DATABASE_URL);
+        return jsonResponse(status, 200);
+      } catch (error: unknown) {
+        console.error('Error fetching zones status:', error);
+        return jsonResponse({ error: 'Internal server error' }, 500);
+      }
+    }
+
+    return jsonResponse({ error: 'Not found' }, 404);
   },
 
   scheduled(
