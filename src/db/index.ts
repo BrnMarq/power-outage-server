@@ -1,16 +1,25 @@
-import 'dotenv/config';
-import { drizzle } from 'drizzle-orm/node-postgres';
+import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
 import * as schema from './schema.js';
 
-const databaseUrl = process.env.DATABASE_URL;
-
-if (!databaseUrl) {
-  throw new Error('DATABASE_URL environment variable is required');
+export interface DbConnection {
+  db: NodePgDatabase<typeof schema>;
+  pool: Pool;
 }
 
-export const pool = new Pool({
-  connectionString: databaseUrl,
-});
+export function createDb(connectionString?: string): DbConnection {
+  const databaseUrl = connectionString ?? process.env.DATABASE_URL;
 
-export const db = drizzle(pool, { schema });
+  if (!databaseUrl) {
+    throw new Error('DATABASE_URL environment variable is required');
+  }
+
+  const pool = new Pool({
+    connectionString: databaseUrl,
+    max: 1,
+  });
+
+  const db = drizzle(pool, { schema });
+
+  return { db, pool };
+}

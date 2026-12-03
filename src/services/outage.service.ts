@@ -1,5 +1,5 @@
 import { and, asc, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
-import { db } from '../db/index.js';
+import { createDb } from '../db/index.js';
 import { nodeOutages, nodes, zoneOutages, zones } from '../db/schema.js';
 
 export const MISSED_PING_THRESHOLD = 3;
@@ -24,8 +24,14 @@ export interface ZoneStatus {
   outageStartedAt: string | null;
 }
 
-export async function handleNodePing(nodeId: string): Promise<boolean> {
-  return db.transaction(async (tx) => {
+export async function handleNodePing(
+  nodeId: string,
+  databaseUrl?: string,
+): Promise<boolean> {
+  const { db, pool } = createDb(databaseUrl);
+
+  try {
+    return await db.transaction(async (tx) => {
     const [updatedNode] = await tx
       .update(nodes)
       .set({ lastPingAt: sql`NOW()` })
@@ -89,11 +95,17 @@ export async function handleNodePing(nodeId: string): Promise<boolean> {
     }
 
     return true;
-  });
+    });
+  } finally {
+    await pool.end();
+  }
 }
 
-export async function evaluateOutages(): Promise<void> {
-  await db.transaction(async (tx) => {
+export async function evaluateOutages(databaseUrl?: string): Promise<void> {
+  const { db, pool } = createDb(databaseUrl);
+
+  try {
+    await db.transaction(async (tx) => {
     const timedOutNodes = await tx
       .select({
         id: nodes.id,
@@ -271,38 +283,49 @@ export async function evaluateOutages(): Promise<void> {
           ),
         );
     }
-  });
+    });
+  } finally {
+    await pool.end();
+  }
 }
 
-export async function getZonesStatus(): Promise<ZoneStatus[]> {
-  const rows = await db
-    .select({
-      zoneId: zones.id,
-      zoneName: zones.name,
-      totalNodes: sql<number>`cast(count(${nodes.id}) as int)`,
-      offlineNodes: sql<number>`cast(count(${nodes.id}) filter (where ${nodes.isOffline} = true) as int)`,
-      outageStartedAt: zoneOutages.startedAt,
-    })
-    .from(zones)
-    .leftJoin(
-      nodes,
-      and(eq(nodes.zoneId, zones.id), isNotNull(nodes.lastPingAt)),
-    )
-    .leftJoin(
-      zoneOutages,
-      and(eq(zoneOutages.zoneId, zones.id), isNull(zoneOutages.endedAt)),
-    )
-    .groupBy(zones.id, zones.name, zoneOutages.id, zoneOutages.startedAt)
-    .orderBy(zones.id);
+export async function getZonesStatus(
+  databaseUrl?: string,
+): Promise<ZoneStatus[]> {
+  const { db, pool } = createDb(databaseUrl);
 
-  return rows.map((row) => ({
-    zoneId: row.zoneId,
-    zoneName: row.zoneName,
-    totalNodes: row.totalNodes,
-    offlineNodes: row.offlineNodes,
-    hasActiveOutage: row.outageStartedAt !== null,
-    outageStartedAt: row.outageStartedAt
-      ? row.outageStartedAt.toISOString()
-      : null,
-  }));
+  try {
+    const rows = await db
+      .select({
+        zoneId: zones.id,
+        zoneName: zones.name,
+        totalNodes: sql<number>`cast(count(${nodes.id}) as int)`,
+        offlineNodes: sql<number>`cast(count(${nodes.id}) filter (where ${nodes.isOffline} = true) as int)`,
+        outageStartedAt: zoneOutages.startedAt,
+      })
+      .from(zones)
+      .leftJoin(
+        nodes,
+        and(eq(nodes.zoneId, zones.id), isNotNull(nodes.lastPingAt)),
+      )
+      .leftJoin(
+        zoneOutages,
+        and(eq(zoneOutages.zoneId, zones.id), isNull(zoneOutages.endedAt)),
+      )
+      .groupBy(zones.id, zones.name, zoneOutages.id, zoneOutages.startedAt)
+      .orderBy(zones.id);
+
+    return rows.map((row) => ({
+      zoneId: row.zoneId,
+      zoneName: row.zoneName,
+      totalNodes: row.totalNodes,
+      offlineNodes: row.offlineNodes,
+      hasActiveOutage: row.outageStartedAt !== null,
+      outageStartedAt: row.outageStartedAt
+        ? row.outageStartedAt.toISOString()
+        : null,
+    }));
+  } finally {
+    await pool.end();
+  }
 }

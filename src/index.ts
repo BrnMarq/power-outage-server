@@ -1,17 +1,7 @@
 import 'dotenv/config';
-import express from 'express';
 import cron from 'node-cron';
-import { pool } from './db/index.js';
-import { httpsMiddleware } from './middleware/https.middleware.js';
-import { v1Router } from './routes/v1.routes.js';
+import { app } from './app.js';
 import { evaluateOutages } from './services/outage.service.js';
-
-const app = express();
-
-app.set('trust proxy', 1);
-app.use(httpsMiddleware);
-
-app.use('/api/v1', v1Router);
 
 let isEvaluating = false;
 
@@ -50,17 +40,11 @@ function shutdown(signal: string): void {
   server.close((serverError?: Error) => {
     if (serverError) {
       console.error('Error closing HTTP server:', serverError);
+      process.exit(1);
+      return;
     }
 
-    pool
-      .end()
-      .then(() => {
-        process.exit(serverError ? 1 : 0);
-      })
-      .catch((poolError: unknown) => {
-        console.error('Error closing PostgreSQL pool:', poolError);
-        process.exit(1);
-      });
+    process.exit(0);
   });
 }
 

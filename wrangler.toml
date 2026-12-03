@@ -1,0 +1,10 @@
+name = "power-outage-server"
+main = "src/worker.ts"
+compatibility_date = "2026-11-01"
+compatibility_flags = ["nodejs_compat"]
+
+[vars]
+ENFORCE_HTTPS = "true"
+
+[triggers]
+crons = ["* * * * *"]
