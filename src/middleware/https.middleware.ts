@@ -5,9 +5,12 @@ export function httpsMiddleware(
   res: Response,
   next: NextFunction,
 ): void {
-  // Plain HTTP is strictly permitted on GET /ping for constrained IoT hardware.
-  // Never emit HSTS headers on /ping so clients do not upgrade future pings to HTTPS.
-  if (req.method === 'GET' && (req.path === '/ping' || req.path === '/ping/')) {
+  // Plain HTTP is strictly permitted on GET /api/v1/ping for constrained IoT hardware.
+  // Never emit HSTS headers on /api/v1/ping so clients do not upgrade future pings to HTTPS.
+  if (
+    req.method === 'GET' &&
+    (req.path === '/api/v1/ping' || req.path === '/api/v1/ping/')
+  ) {
     next();
     return;
   }

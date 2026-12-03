@@ -1,8 +1,19 @@
-import { and, asc, desc, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/index.js';
 import { nodeOutages, nodes, zoneOutages, zones } from '../db/schema.js';
 
 export const MISSED_PING_THRESHOLD = 3;
+export const ZONE_OUTAGE_THRESHOLD_NUMERATOR = 3;
+export const ZONE_OUTAGE_THRESHOLD_DENOMINATOR = 4;
+export const SIMULTANEOUS_DROP_WINDOW_MINUTES = 5;
+
+function meetsOutageConsensus(offlineNodes: number, totalNodes: number): boolean {
+  return (
+    totalNodes > 0 &&
+    offlineNodes * ZONE_OUTAGE_THRESHOLD_DENOMINATOR >=
+      totalNodes * ZONE_OUTAGE_THRESHOLD_NUMERATOR
+  );
+}
 
 export interface ZoneStatus {
   zoneId: number;
@@ -64,7 +75,7 @@ export async function handleNodePing(nodeId: string): Promise<boolean> {
       const totalNodes = zoneCounts?.totalNodes ?? 0;
       const offlineNodes = zoneCounts?.offlineNodes ?? 0;
 
-      if (offlineNodes * 2 <= totalNodes) {
+      if (!meetsOutageConsensus(offlineNodes, totalNodes)) {
         await tx
           .update(zoneOutages)
           .set({ endedAt: sql`NOW()` })
@@ -144,16 +155,28 @@ export async function evaluateOutages(): Promise<void> {
 
     const zoneAggregates = await tx
       .select({
-        zoneId: nodes.zoneId,
-        totalNodes: sql<number>`cast(count(*) as int)`,
-        offlineNodes: sql<number>`cast(count(*) filter (where ${nodes.isOffline} = true) as int)`,
+        zoneId: zones.id,
+        totalNodes: sql<number>`cast(count(${nodes.id}) as int)`,
+        offlineNodes: sql<number>`cast(count(${nodes.id}) filter (where ${nodes.isOffline} = true) as int)`,
       })
-      .from(nodes)
-      .where(isNotNull(nodes.lastPingAt))
-      .groupBy(nodes.zoneId);
+      .from(zones)
+      .leftJoin(
+        nodes,
+        and(eq(nodes.zoneId, zones.id), isNotNull(nodes.lastPingAt)),
+      )
+      .groupBy(zones.id);
 
     for (const zone of zoneAggregates) {
-      if (zone.offlineNodes * 2 <= zone.totalNodes) {
+      if (!meetsOutageConsensus(zone.offlineNodes, zone.totalNodes)) {
+        await tx
+          .update(zoneOutages)
+          .set({ endedAt: sql`NOW()` })
+          .where(
+            and(
+              eq(zoneOutages.zoneId, zone.zoneId),
+              isNull(zoneOutages.endedAt),
+            ),
+          );
         continue;
       }
 
@@ -169,38 +192,39 @@ export async function evaluateOutages(): Promise<void> {
         .limit(1);
 
       if (!activeZoneOutage) {
-        const [recentOutage] = await tx
+        // Require >=75% of initialized nodes to have dropped within the simultaneous-drop window
+        // before opening a new zone outage, preventing isolated stale node outages from triggering one.
+        const recentDropConditions = and(
+          eq(nodes.zoneId, zone.zoneId),
+          eq(nodes.isOffline, true),
+          isNotNull(nodes.lastPingAt),
+          isNull(nodeOutages.endedAt),
+          sql`${nodeOutages.startedAt} >= NOW() - make_interval(mins => ${SIMULTANEOUS_DROP_WINDOW_MINUTES})`,
+        );
+
+        const [recentDropSummary] = await tx
+          .select({
+            recentOfflineNodes: sql<number>`cast(count(distinct ${nodes.id}) as int)`,
+          })
+          .from(nodeOutages)
+          .innerJoin(nodes, eq(nodes.id, nodeOutages.nodeId))
+          .where(recentDropConditions);
+
+        const recentOfflineNodes = recentDropSummary?.recentOfflineNodes ?? 0;
+
+        if (!meetsOutageConsensus(recentOfflineNodes, zone.totalNodes)) {
+          continue;
+        }
+
+        const [earliestRecentOutage] = await tx
           .select({ startedAt: nodeOutages.startedAt })
           .from(nodeOutages)
           .innerJoin(nodes, eq(nodes.id, nodeOutages.nodeId))
-          .where(
-            and(
-              eq(nodes.zoneId, zone.zoneId),
-              isNull(nodeOutages.endedAt),
-              sql`${nodeOutages.startedAt} >= NOW() - INTERVAL '10 minutes'`,
-            ),
-          )
+          .where(recentDropConditions)
           .orderBy(asc(nodeOutages.startedAt))
           .limit(1);
 
-        let outageStartedAt = recentOutage?.startedAt;
-
-        if (!outageStartedAt) {
-          const [latestOutage] = await tx
-            .select({ startedAt: nodeOutages.startedAt })
-            .from(nodeOutages)
-            .innerJoin(nodes, eq(nodes.id, nodeOutages.nodeId))
-            .where(
-              and(
-                eq(nodes.zoneId, zone.zoneId),
-                isNull(nodeOutages.endedAt),
-              ),
-            )
-            .orderBy(desc(nodeOutages.startedAt))
-            .limit(1);
-
-          outageStartedAt = latestOutage?.startedAt ?? new Date();
-        }
+        const outageStartedAt = earliestRecentOutage?.startedAt ?? new Date();
 
         const [createdZoneOutage] = await tx
           .insert(zoneOutages)
@@ -260,7 +284,10 @@ export async function getZonesStatus(): Promise<ZoneStatus[]> {
       outageStartedAt: zoneOutages.startedAt,
     })
     .from(zones)
-    .leftJoin(nodes, eq(nodes.zoneId, zones.id))
+    .leftJoin(
+      nodes,
+      and(eq(nodes.zoneId, zones.id), isNotNull(nodes.lastPingAt)),
+    )
     .leftJoin(
       zoneOutages,
       and(eq(zoneOutages.zoneId, zones.id), isNull(zoneOutages.endedAt)),
