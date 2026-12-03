@@ -48,11 +48,20 @@ app.get('/status', async (_req: Request, res: Response) => {
   }
 });
 
+let isEvaluating = false;
+
 cron.schedule('* * * * *', async () => {
+  if (isEvaluating) {
+    return;
+  }
+
+  isEvaluating = true;
   try {
     await evaluateOutages();
   } catch (error: unknown) {
     console.error('Error during scheduled outage evaluation:', error);
+  } finally {
+    isEvaluating = false;
   }
 });
 

@@ -44,7 +44,7 @@ export const nodes = pgTable(
     alias: text('alias').notNull(),
     isp: text('isp'),
     pingIntervalSec: integer('ping_interval_sec').notNull().default(30),
-    lastPingAt: timestamp('last_ping_at', { withTimezone: true }).notNull().defaultNow(),
+    lastPingAt: timestamp('last_ping_at', { withTimezone: true }),
     isOffline: boolean('is_offline').notNull().default(false),
     activeNodeOutageId: integer('active_node_outage_id').references(
       (): AnyPgColumn => nodeOutages.id,

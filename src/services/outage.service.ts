@@ -1,4 +1,4 @@
-import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
 import { db } from '../db/index.js';
 import { nodeOutages, nodes, zoneOutages, zones } from '../db/schema.js';
 
@@ -57,7 +57,9 @@ export async function handleNodePing(nodeId: string): Promise<boolean> {
           offlineNodes: sql<number>`cast(count(*) filter (where ${nodes.isOffline} = true) as int)`,
         })
         .from(nodes)
-        .where(eq(nodes.zoneId, updatedNode.zoneId));
+        .where(
+          and(eq(nodes.zoneId, updatedNode.zoneId), isNotNull(nodes.lastPingAt)),
+        );
 
       const totalNodes = zoneCounts?.totalNodes ?? 0;
       const offlineNodes = zoneCounts?.offlineNodes ?? 0;
@@ -92,11 +94,17 @@ export async function evaluateOutages(): Promise<void> {
       .where(
         and(
           eq(nodes.isOffline, false),
+          isNotNull(nodes.lastPingAt),
           sql`${nodes.lastPingAt} < NOW() - make_interval(secs => ${nodes.pingIntervalSec} * ${MISSED_PING_THRESHOLD})`,
         ),
-      );
+      )
+      .for('update', { skipLocked: true });
 
     for (const node of timedOutNodes) {
+      if (!node.lastPingAt) {
+        continue;
+      }
+
       const startedAt = new Date(
         node.lastPingAt.getTime() + node.pingIntervalSec * 1000,
       );
@@ -141,6 +149,7 @@ export async function evaluateOutages(): Promise<void> {
         offlineNodes: sql<number>`cast(count(*) filter (where ${nodes.isOffline} = true) as int)`,
       })
       .from(nodes)
+      .where(isNotNull(nodes.lastPingAt))
       .groupBy(nodes.zoneId);
 
     for (const zone of zoneAggregates) {
@@ -160,7 +169,7 @@ export async function evaluateOutages(): Promise<void> {
         .limit(1);
 
       if (!activeZoneOutage) {
-        const openOutages = await tx
+        const [recentOutage] = await tx
           .select({ startedAt: nodeOutages.startedAt })
           .from(nodeOutages)
           .innerJoin(nodes, eq(nodes.id, nodeOutages.nodeId))
@@ -168,28 +177,58 @@ export async function evaluateOutages(): Promise<void> {
             and(
               eq(nodes.zoneId, zone.zoneId),
               isNull(nodeOutages.endedAt),
+              sql`${nodeOutages.startedAt} >= NOW() - INTERVAL '10 minutes'`,
             ),
           )
-          .orderBy(nodeOutages.startedAt)
+          .orderBy(asc(nodeOutages.startedAt))
           .limit(1);
 
-        const earliestStartedAt = openOutages[0]?.startedAt ?? new Date();
+        let outageStartedAt = recentOutage?.startedAt;
+
+        if (!outageStartedAt) {
+          const [latestOutage] = await tx
+            .select({ startedAt: nodeOutages.startedAt })
+            .from(nodeOutages)
+            .innerJoin(nodes, eq(nodes.id, nodeOutages.nodeId))
+            .where(
+              and(
+                eq(nodes.zoneId, zone.zoneId),
+                isNull(nodeOutages.endedAt),
+              ),
+            )
+            .orderBy(desc(nodeOutages.startedAt))
+            .limit(1);
+
+          outageStartedAt = latestOutage?.startedAt ?? new Date();
+        }
 
         const [createdZoneOutage] = await tx
           .insert(zoneOutages)
           .values({
             zoneId: zone.zoneId,
-            startedAt: earliestStartedAt,
+            startedAt: outageStartedAt,
           })
+          .onConflictDoNothing()
           .returning({ id: zoneOutages.id });
 
-        if (!createdZoneOutage) {
-          throw new Error(
-            `Failed to create zone_outages row for zone ${zone.zoneId}`,
-          );
+        if (createdZoneOutage) {
+          activeZoneOutage = createdZoneOutage;
+        } else {
+          [activeZoneOutage] = await tx
+            .select({ id: zoneOutages.id })
+            .from(zoneOutages)
+            .where(
+              and(
+                eq(zoneOutages.zoneId, zone.zoneId),
+                isNull(zoneOutages.endedAt),
+              ),
+            )
+            .limit(1);
         }
 
-        activeZoneOutage = createdZoneOutage;
+        if (!activeZoneOutage) {
+          continue;
+        }
       }
 
       const zoneNodeIdsSubquery = tx
